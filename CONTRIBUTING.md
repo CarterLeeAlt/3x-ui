@@ -4,7 +4,7 @@
 - Rename `.env.example` to `.env `
 - Run `main.go` with the Go version in `go.mod`.
 
-The application uses the upstream `v2.9.4` baseline (`8bea0fde`), with Vue 2 and Ant Design Vue assets embedded from `web/assets` and server-rendered templates in `web/html`. The fork release version is `2.9.5`. Keep the existing page structure and controls.
+The application uses the upstream `v2.9.4` baseline (`8bea0fde`), with Vue 2 and Ant Design Vue assets embedded from `web/assets` and server-rendered templates in `web/html`. The fork release version is `2.9.6`. Keep the existing page structure and controls.
 
 The web language is fixed to Simplified Chinese. A fresh browser defaults to the light theme; only explicit theme controls change it, and local storage remembers the manual choice. System color changes do not change the panel theme.
 

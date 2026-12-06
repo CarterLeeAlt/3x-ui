@@ -22,7 +22,7 @@
 
 ## 快速开始
 
-本 fork 的定制版本号为 `2.9.5`，源码基线为上游 `v2.9.4`（`8bea0fde`），使用原版 Vue 2 界面和 SQLite 数据库。网页固定简体中文，主题默认明亮，仅手动切换并记住选择；Windows 管理页面仅监听 `127.0.0.1`。随包内核固定为官方 Xray `v26.3.27`。面板编译所用的 Xray Go 库独立包含安全修复，不替换内核程序。
+本 fork 的定制版本号为 `2.9.6`，源码基线为上游 `v2.9.4`（`8bea0fde`），使用原版 Vue 2 界面和 SQLite 数据库。网页固定简体中文，主题默认明亮，仅手动切换并记住选择；Windows 管理页面仅监听 `127.0.0.1`。随包内核固定为官方 Xray `v26.3.27`。面板编译所用的 Xray Go 库独立包含安全修复，不替换内核程序。
 
 ```
 bash <(curl -Ls https://raw.githubusercontent.com/CarterLeeAlt/3x-ui/main/install.sh)
