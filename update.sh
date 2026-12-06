@@ -385,8 +385,12 @@ ssl_cert_issue() {
 
     # get the domain here, and we need to verify it
     local domain=""
+    SSL_ISSUED_DOMAIN=""
     while true; do
-        read -rp "Please enter your domain name: " domain
+        if ! read -rp "Please enter your domain name: " domain; then
+            echo -e "${red}Input interrupted. Cancelling SSL certificate setup.${plain}"
+            return 1
+        fi
         domain="${domain// /}" # Trim whitespace
 
         if [[ -z "$domain" ]]; then
@@ -521,6 +525,7 @@ ssl_cert_issue() {
     systemctl start x-ui 2> /dev/null || rc-service x-ui start 2> /dev/null
 
     # Prompt user to set panel paths after successful certificate installation
+    local setPanel=""
     read -rp "Would you like to set this certificate for the panel? (y/n): " setPanel
     if [[ "$setPanel" == "y" || "$setPanel" == "Y" ]]; then
         local webCertFile="/root/cert/${domain}/fullchain.pem"
@@ -528,15 +533,24 @@ ssl_cert_issue() {
 
         if [[ -f "$webCertFile" && -f "$webKeyFile" ]]; then
             ${xui_folder}/x-ui cert -webCert "$webCertFile" -webCertKey "$webKeyFile"
-            echo -e "${green}Certificate paths set for the panel${plain}"
-            echo -e "${green}Certificate File: $webCertFile${plain}"
-            echo -e "${green}Private Key File: $webKeyFile${plain}"
-            echo ""
-            echo -e "${green}Access URL: https://${domain}:${existing_port}/${existing_webBasePath}${plain}"
-            echo -e "${yellow}Panel will restart to apply SSL certificate...${plain}"
-            systemctl restart x-ui 2> /dev/null || rc-service x-ui restart 2> /dev/null
+            if has_panel_ssl_cert; then
+                echo -e "${green}Certificate paths set for the panel${plain}"
+                echo -e "${green}Certificate File: $webCertFile${plain}"
+                echo -e "${green}Private Key File: $webKeyFile${plain}"
+                echo -e "${yellow}Panel will restart to apply SSL certificate...${plain}"
+                if restart_xui_service; then
+                    PANEL_RESTARTED=true
+                else
+                    PANEL_RESTART_FAILED=true
+                    echo -e "${red}Error: Failed to restart x-ui after setting certificate paths.${plain}"
+                fi
+            else
+                echo -e "${red}Error: Failed to apply certificate paths to the panel.${plain}"
+                return 1
+            fi
         else
             echo -e "${red}Error: Certificate or private key file not found for domain: $domain.${plain}"
+            return 1
         fi
     else
         echo -e "${yellow}Skipping panel path setting.${plain}"
@@ -544,57 +558,196 @@ ssl_cert_issue() {
 
     return 0
 }
-# Unified interactive SSL setup (domain or IP)
-# Sets global `SSL_HOST` to the chosen domain/IP
+
+format_url_host() {
+    local host="$1"
+    if [[ -z "${host}" ]]; then
+        echo "<server-ip>"
+    elif [[ "${host}" == *:* && "${host}" != \[*\] ]]; then
+        echo "[${host}]"
+    else
+        echo "${host}"
+    fi
+}
+
+print_access_url() {
+    local protocol="$1"
+    local host="$2"
+    local port="$3"
+    local base_path="$4"
+    local formatted_host
+    formatted_host=$(format_url_host "${host}")
+    if [[ "${formatted_host}" == "<server-ip>" ]]; then
+        echo -e "${green}Access URL (template): ${protocol}://${formatted_host}:${port}/${base_path}${plain}"
+        if [[ "${protocol}" == "https" ]]; then
+            echo -e "${yellow}Note: Replace <server-ip> with the domain or IP covered by your SSL certificate.${plain}"
+        else
+            echo -e "${yellow}Note: Replace <server-ip> with your server IP or domain.${plain}"
+        fi
+    else
+        echo -e "${green}Access URL: ${protocol}://${formatted_host}:${port}/${base_path}${plain}"
+    fi
+}
+
+resolve_existing_cert_host() {
+    local cert_path="$1"
+    local server_ip="$2"
+    local cert_dir_name=""
+    if [[ -n "${cert_path}" ]]; then
+        cert_dir_name=$(basename "$(dirname "${cert_path}")")
+    fi
+    if [[ -n "${cert_dir_name}" ]] && is_domain "${cert_dir_name}"; then
+        echo "${cert_dir_name}"
+    elif [[ "${cert_dir_name}" == "ip" ]]; then
+        echo "${server_ip}"
+    else
+        echo ""
+    fi
+}
+
+restart_xui_service() {
+    if [[ $release == "alpine" ]]; then
+        rc-service x-ui restart > /dev/null 2>&1
+    else
+        systemctl restart x-ui > /dev/null 2>&1
+    fi
+}
+
+has_panel_ssl_cert() {
+    local cert_output
+    cert_output=$(${xui_folder}/x-ui setting -getCert true 2> /dev/null)
+    PANEL_CERT_PATH=$(echo "${cert_output}" | sed -n 's/^cert:[[:space:]]*//p' | head -n1 | sed 's/[[:space:]]*$//')
+    PANEL_KEY_PATH=$(echo "${cert_output}" | sed -n 's/^key:[[:space:]]*//p' | head -n1 | sed 's/[[:space:]]*$//')
+    [[ -n "${PANEL_CERT_PATH}" && -n "${PANEL_KEY_PATH}" ]]
+}
+
+print_ssl_status_summary() {
+    case "${SSL_STATUS}" in
+        configured)
+            echo -e "${green}✓ SSL Certificate: Enabled and configured${plain}"
+            ;;
+        skipped)
+            echo -e "${yellow}⚠ SSL Certificate: Skipped (HTTP only; run 'x-ui' -> option 19 to configure later)${plain}"
+            ;;
+        *)
+            echo -e "${yellow}⚠ SSL Certificate: Not configured (HTTP fallback; run 'x-ui' -> option 19 to configure later)${plain}"
+            ;;
+    esac
+}
+
+# Unified interactive SSL setup (skip, domain, IP, or custom)
+# Sets globals `SSL_HOST`, `SSL_PROTOCOL`, `SSL_STATUS`, `PANEL_RESTARTED`, and `PANEL_RESTART_FAILED`
 prompt_and_setup_ssl() {
     local panel_port="$1"
     local web_base_path="$2" # expected without leading slash
     local server_ip="$3"
 
+    local display_host
+    display_host=$(format_url_host "${server_ip}")
     local ssl_choice=""
 
-    echo -e "${yellow}Choose SSL certificate setup method:${plain}"
-    echo -e "${green}1.${plain} Let's Encrypt for Domain (90-day validity, auto-renews)"
-    echo -e "${green}2.${plain} Let's Encrypt for IP Address (6-day validity, auto-renews)"
-    echo -e "${green}3.${plain} Custom SSL Certificate (Path to existing files)"
-    echo -e "${blue}Note:${plain} Options 1 & 2 require port 80 open. Option 3 requires manual paths."
-    read -rp "Choose an option (default 2 for IP): " ssl_choice
-    ssl_choice="${ssl_choice// /}" # Trim whitespace
+    SSL_HOST="${display_host}"
+    SSL_PROTOCOL="http"
+    SSL_STATUS="skipped"
+    PANEL_RESTARTED=false
+    PANEL_RESTART_FAILED=false
 
-    # Default to 2 (IP cert) if input is empty or invalid (not 1 or 3)
-    if [[ "$ssl_choice" != "1" && "$ssl_choice" != "3" ]]; then
-        ssl_choice="2"
-    fi
+    echo -e "${yellow}Choose SSL certificate setup method:${plain}"
+    echo -e "${green}1.${plain} Skip SSL Certificate (Default, access panel via HTTP)"
+    echo -e "${green}2.${plain} Let's Encrypt for Domain (90-day validity, auto-renews)"
+    echo -e "${green}3.${plain} Let's Encrypt for IP Address (6-day validity, auto-renews)"
+    echo -e "${green}4.${plain} Custom SSL Certificate (Path to existing files)"
+    echo -e "${blue}Note:${plain} Options 2 & 3 require port 80 open. Option 4 requires manual paths."
+
+    while true; do
+        local read_eof=false
+        if ! read -rp "Choose an option (default 1 to skip): " ssl_choice; then
+            read_eof=true
+        fi
+        ssl_choice="${ssl_choice// /}" # Trim whitespace
+
+        if [[ -z "$ssl_choice" ]]; then
+            ssl_choice="1"
+            break
+        fi
+
+        if [[ "$ssl_choice" == "1" || "$ssl_choice" == "2" || "$ssl_choice" == "3" || "$ssl_choice" == "4" ]]; then
+            break
+        fi
+
+        echo -e "${red}Invalid option: '${ssl_choice}'. Please enter 1, 2, 3, or 4 (or press Enter to skip).${plain}"
+        if [[ "${read_eof}" == "true" ]]; then
+            ssl_choice="1"
+            break
+        fi
+    done
 
     case "$ssl_choice" in
         1)
+            # User chose to skip SSL setup; reflect existing cert pair if already configured
+            if has_panel_ssl_cert; then
+                echo -e "${green}Skipping SSL certificate setup. Keeping existing panel SSL certificate.${plain}"
+                SSL_HOST=$(format_url_host "$(resolve_existing_cert_host "${PANEL_CERT_PATH}" "${server_ip}")")
+                SSL_PROTOCOL="https"
+                SSL_STATUS="configured"
+            else
+                echo -e "${yellow}Skipping SSL certificate setup. Panel will be accessible via HTTP.${plain}"
+                echo -e "${yellow}You can configure SSL later via 'x-ui' -> option 19 (SSL Certificate Management).${plain}"
+                SSL_HOST="${display_host}"
+                SSL_PROTOCOL="http"
+                SSL_STATUS="skipped"
+            fi
+            ;;
+        2)
             # User chose Let's Encrypt domain option
             echo -e "${green}Using Let's Encrypt for domain certificate...${plain}"
+            SSL_ISSUED_DOMAIN=""
             if ssl_cert_issue; then
                 local cert_domain="${SSL_ISSUED_DOMAIN}"
                 if [[ -z "${cert_domain}" ]]; then
                     cert_domain=$(~/.acme.sh/acme.sh --list 2> /dev/null | tail -1 | awk '{print $1}')
                 fi
 
-                if [[ -n "${cert_domain}" ]]; then
-                    SSL_HOST="${cert_domain}"
-                    echo -e "${green}✓ SSL certificate configured successfully with domain: ${cert_domain}${plain}"
+                if has_panel_ssl_cert; then
+                    if [[ -n "${cert_domain}" ]]; then
+                        SSL_HOST=$(format_url_host "${cert_domain}")
+                        echo -e "${green}✓ SSL certificate configured successfully with domain: ${cert_domain}${plain}"
+                    else
+                        echo -e "${yellow}SSL setup may have completed, but domain extraction failed${plain}"
+                        SSL_HOST="${display_host}"
+                    fi
+                    SSL_PROTOCOL="https"
+                    SSL_STATUS="configured"
                 else
-                    echo -e "${yellow}SSL setup may have completed, but domain extraction failed${plain}"
-                    SSL_HOST="${server_ip}"
+                    echo -e "${yellow}SSL certificate was not applied to the panel. Panel will be accessible via HTTP.${plain}"
+                    SSL_HOST=$(format_url_host "${server_ip:-${cert_domain}}")
+                    SSL_PROTOCOL="http"
+                    SSL_STATUS="skipped"
                 fi
             else
                 echo -e "${red}SSL certificate setup failed for domain mode.${plain}"
-                SSL_HOST="${server_ip}"
+                SSL_HOST=$(format_url_host "${server_ip:-${SSL_ISSUED_DOMAIN}}")
+                SSL_PROTOCOL="http"
+                SSL_STATUS="failed"
             fi
             ;;
-        2)
+        3)
             # User chose Let's Encrypt IP certificate option
+            if [[ -z "${server_ip}" ]]; then
+                echo -e "${red}✗ Failed to detect server IPv4 address. Cannot issue IP SSL certificate.${plain}"
+                SSL_HOST="${display_host}"
+                SSL_PROTOCOL="http"
+                SSL_STATUS="failed"
+                return
+            fi
+
             echo -e "${green}Using Let's Encrypt for IP certificate (shortlived profile)...${plain}"
 
             # Ask for optional IPv6
             local ipv6_addr=""
-            read -rp "Do you have an IPv6 address to include? (leave empty to skip): " ipv6_addr
+            if ! read -rp "Do you have an IPv6 address to include? (leave empty to skip): " ipv6_addr; then
+                ipv6_addr=""
+            fi
             ipv6_addr="${ipv6_addr// /}" # Trim whitespace
 
             # Stop panel if running (port 80 needed)
@@ -605,36 +758,52 @@ prompt_and_setup_ssl() {
             fi
 
             setup_ip_certificate "${server_ip}" "${ipv6_addr}"
-            if [ $? -eq 0 ]; then
-                SSL_HOST="${server_ip}"
+            if [[ $? -eq 0 ]] && has_panel_ssl_cert; then
+                SSL_HOST=$(format_url_host "${server_ip}")
+                SSL_PROTOCOL="https"
+                SSL_STATUS="configured"
                 echo -e "${green}✓ Let's Encrypt IP certificate configured successfully${plain}"
             else
                 echo -e "${red}✗ IP certificate setup failed. Please check port 80 is open.${plain}"
-                SSL_HOST="${server_ip}"
+                SSL_HOST=$(format_url_host "${server_ip}")
+                SSL_PROTOCOL="http"
+                SSL_STATUS="failed"
             fi
 
-            # Restart panel after SSL is configured (restart applies new cert settings)
-            if [[ $release == "alpine" ]]; then
-                rc-service x-ui restart > /dev/null 2>&1
+            # Restart panel after SSL attempt (ensures panel is running and applies new cert/path settings)
+            if restart_xui_service; then
+                PANEL_RESTARTED=true
             else
-                systemctl restart x-ui > /dev/null 2>&1
+                PANEL_RESTART_FAILED=true
+                echo -e "${red}Error: Failed to restart x-ui service after IP SSL step.${plain}"
             fi
-
             ;;
-        3)
+        4)
             # User chose Custom Paths (User Provided) option
             echo -e "${green}Using custom existing certificate...${plain}"
             local custom_cert=""
             local custom_key=""
             local custom_domain=""
 
-            # 3.1 Request Domain to compose Panel URL later
-            read -rp "Please enter domain name certificate issued for: " custom_domain
+            # 4.1 Request Domain to compose Panel URL later
+            if ! read -rp "Please enter domain name certificate issued for: " custom_domain; then
+                echo -e "${red}Input interrupted. Skipping custom SSL certificate setup.${plain}"
+                SSL_HOST="${display_host}"
+                SSL_PROTOCOL="http"
+                SSL_STATUS="failed"
+                return
+            fi
             custom_domain="${custom_domain// /}" # Remove spaces
 
-            # 3.2 Loop for Certificate Path
+            # 4.2 Loop for Certificate Path
             while true; do
-                read -rp "Input certificate path (keywords: .crt / fullchain): " custom_cert
+                if ! read -rp "Input certificate path (keywords: .crt / fullchain): " custom_cert; then
+                    echo -e "${red}Input interrupted. Skipping custom SSL certificate setup.${plain}"
+                    SSL_HOST="${display_host}"
+                    SSL_PROTOCOL="http"
+                    SSL_STATUS="failed"
+                    return
+                fi
                 # Strip quotes if present
                 custom_cert=$(echo "$custom_cert" | tr -d '"' | tr -d "'")
 
@@ -649,9 +818,15 @@ prompt_and_setup_ssl() {
                 fi
             done
 
-            # 3.3 Loop for Private Key Path
+            # 4.3 Loop for Private Key Path
             while true; do
-                read -rp "Input private key path (keywords: .key / privatekey): " custom_key
+                if ! read -rp "Input private key path (keywords: .key / privatekey): " custom_key; then
+                    echo -e "${red}Input interrupted. Skipping custom SSL certificate setup.${plain}"
+                    SSL_HOST="${display_host}"
+                    SSL_PROTOCOL="http"
+                    SSL_STATUS="failed"
+                    return
+                fi
                 # Strip quotes if present
                 custom_key=$(echo "$custom_key" | tr -d '"' | tr -d "'")
 
@@ -666,24 +841,28 @@ prompt_and_setup_ssl() {
                 fi
             done
 
-            # 3.4 Apply Settings via x-ui binary
-            ${xui_folder}/x-ui cert -webCert "$custom_cert" -webCertKey "$custom_key" > /dev/null 2>&1
+            # 4.4 Apply Settings via x-ui binary
+            if ${xui_folder}/x-ui cert -webCert "$custom_cert" -webCertKey "$custom_key" > /dev/null 2>&1 && has_panel_ssl_cert; then
+                # Set SSL_HOST for composing Panel URL
+                SSL_HOST=$(format_url_host "${custom_domain:-${server_ip}}")
+                SSL_PROTOCOL="https"
+                SSL_STATUS="configured"
 
-            # Set SSL_HOST for composing Panel URL
-            if [[ -n "$custom_domain" ]]; then
-                SSL_HOST="$custom_domain"
+                echo -e "${green}✓ Custom certificate paths applied.${plain}"
+                echo -e "${yellow}Note: You are responsible for renewing these files externally.${plain}"
+
+                if restart_xui_service; then
+                    PANEL_RESTARTED=true
+                else
+                    PANEL_RESTART_FAILED=true
+                    echo -e "${red}Error: Failed to restart x-ui service after applying custom certificate.${plain}"
+                fi
             else
-                SSL_HOST="${server_ip}"
+                echo -e "${red}✗ Failed to apply custom certificate paths.${plain}"
+                SSL_HOST="${display_host}"
+                SSL_PROTOCOL="http"
+                SSL_STATUS="failed"
             fi
-
-            echo -e "${green}✓ Custom certificate paths applied.${plain}"
-            echo -e "${yellow}Note: You are responsible for renewing these files externally.${plain}"
-
-            systemctl restart x-ui > /dev/null 2>&1 || rc-service x-ui restart > /dev/null 2>&1
-            ;;
-        *)
-            echo -e "${red}Invalid option. Skipping SSL setup.${plain}"
-            SSL_HOST="${server_ip}"
             ;;
     esac
 }
@@ -693,8 +872,6 @@ config_after_update() {
     ${xui_folder}/x-ui setting -show true
     ${xui_folder}/x-ui migrate
 
-    # Properly detect empty cert by checking if cert: line exists and has content after it
-    local existing_cert=$(${xui_folder}/x-ui setting -getCert true 2> /dev/null | grep 'cert:' | awk -F': ' '{print $2}' | tr -d '[:space:]')
     local existing_port=$(${xui_folder}/x-ui setting -show true | grep -Eo 'port: .+' | awk '{print $2}')
     local existing_webBasePath=$(${xui_folder}/x-ui setting -show true | grep -Eo 'webBasePath: .+' | awk '{print $2}' | sed 's#^/##')
 
@@ -719,51 +896,85 @@ config_after_update() {
     done
 
     # Handle missing/short webBasePath
+    local web_base_path_updated=false
     if [[ ${#existing_webBasePath} -lt 4 ]]; then
         echo -e "${yellow}WebBasePath is missing or too short. Generating a new one...${plain}"
         local config_webBasePath=$(gen_random_string 18)
         ${xui_folder}/x-ui setting -webBasePath "${config_webBasePath}"
-        existing_webBasePath="${config_webBasePath}"
-        echo -e "${green}New WebBasePath: ${config_webBasePath}${plain}"
+        local verified_webBasePath
+        verified_webBasePath=$(${xui_folder}/x-ui setting -show true 2> /dev/null | grep -Eo 'webBasePath: .+' | awk '{print $2}' | sed 's#^/##; s#/$##')
+        if [[ "${verified_webBasePath}" != "${config_webBasePath}" ]]; then
+            echo -e "${red}Error: Failed to persist new WebBasePath to database.${plain}"
+            return 1
+        fi
+        existing_webBasePath="${verified_webBasePath}"
+        web_base_path_updated=true
+        echo -e "${green}New WebBasePath: ${existing_webBasePath}${plain}"
     fi
+
+    PANEL_RESTARTED=false
+    PANEL_RESTART_FAILED=false
 
     # Check and prompt for SSL if missing
-    if [[ -z "$existing_cert" ]]; then
+    if ! has_panel_ssl_cert; then
         echo ""
-        echo -e "${red}═══════════════════════════════════════════${plain}"
-        echo -e "${red}      ⚠ NO SSL CERTIFICATE DETECTED ⚠     ${plain}"
-        echo -e "${red}═══════════════════════════════════════════${plain}"
-        echo -e "${yellow}For security, SSL certificate is MANDATORY for all panels.${plain}"
-        echo -e "${yellow}Let's Encrypt now supports both domains and IP addresses!${plain}"
+        echo -e "${yellow}═══════════════════════════════════════════${plain}"
+        echo -e "${yellow}      SSL Certificate Setup (OPTIONAL)     ${plain}"
+        echo -e "${yellow}═══════════════════════════════════════════${plain}"
+        echo -e "${yellow}No SSL certificate is currently configured.${plain}"
+        echo -e "${yellow}SSL certificate is optional (default: skip and use HTTP).${plain}"
+        echo -e "${yellow}Let's Encrypt supports both domains and IP addresses.${plain}"
         echo ""
 
-        if [[ -z "${server_ip}" ]]; then
-            echo -e "${red}Failed to detect server IP${plain}"
-            echo -e "${yellow}Please configure SSL manually using: x-ui${plain}"
-            return
-        fi
-
-        # Prompt and setup SSL (domain or IP)
+        # Prompt and setup SSL (skip, domain, IP, or custom)
         prompt_and_setup_ssl "${existing_port}" "${existing_webBasePath}" "${server_ip}"
 
+        # Restart panel once if webBasePath changed and SSL setup did not already attempt a restart
+        if [[ "${web_base_path_updated}" == "true" && "${PANEL_RESTARTED}" != "true" && "${PANEL_RESTART_FAILED}" != "true" ]]; then
+            if restart_xui_service; then
+                PANEL_RESTARTED=true
+            else
+                PANEL_RESTART_FAILED=true
+            fi
+        fi
+
+        if [[ "${PANEL_RESTART_FAILED}" == "true" ]]; then
+            echo -e "${red}Error: Failed to restart x-ui service. Updated settings may not be active yet.${plain}"
+            echo -e "${yellow}Please check service status and run 'x-ui restart' manually.${plain}"
+            return 1
+        fi
+
         echo ""
         echo -e "${green}═══════════════════════════════════════════${plain}"
         echo -e "${green}     Panel Access Information              ${plain}"
         echo -e "${green}═══════════════════════════════════════════${plain}"
-        echo -e "${green}Access URL: https://${SSL_HOST}:${existing_port}/${existing_webBasePath}${plain}"
+        print_access_url "${SSL_PROTOCOL}" "${SSL_HOST}" "${existing_port}" "${existing_webBasePath}"
         echo -e "${green}═══════════════════════════════════════════${plain}"
-        echo -e "${yellow}⚠ SSL Certificate: Enabled and configured${plain}"
+        print_ssl_status_summary
     else
+        if [[ "${web_base_path_updated}" == "true" ]]; then
+            if restart_xui_service; then
+                PANEL_RESTARTED=true
+            else
+                echo -e "${red}Error: Failed to restart x-ui service after updating WebBasePath.${plain}"
+                echo -e "${yellow}Please check service status and run 'x-ui restart' manually.${plain}"
+                return 1
+            fi
+        fi
+
         echo -e "${green}SSL certificate is already configured${plain}"
-        # Show access URL with existing certificate
-        local cert_domain=$(basename "$(dirname "$existing_cert")")
+        # Show access URL with existing certificate from the same -getCert read
+        local cert_host
+        cert_host=$(resolve_existing_cert_host "${PANEL_CERT_PATH}" "${server_ip}")
         echo ""
         echo -e "${green}═══════════════════════════════════════════${plain}"
         echo -e "${green}     Panel Access Information              ${plain}"
         echo -e "${green}═══════════════════════════════════════════${plain}"
-        echo -e "${green}Access URL: https://${cert_domain}:${existing_port}/${existing_webBasePath}${plain}"
+        print_access_url "https" "${cert_host}" "${existing_port}" "${existing_webBasePath}"
         echo -e "${green}═══════════════════════════════════════════${plain}"
     fi
+
+    return 0
 }
 
 update_x-ui() {
@@ -955,7 +1166,9 @@ update_x-ui() {
         systemctl start x-ui > /dev/null 2>&1
     fi
 
-    config_after_update
+    if ! config_after_update; then
+        _fail "ERROR: Post-update configuration failed. Please check x-ui settings and service status."
+    fi
 
     echo -e "${green}x-ui ${tag_version}${plain} updating finished, it is running now..."
     echo -e ""
